@@ -2873,6 +2873,185 @@ function ManageActivitiesView({ activeOrg, activities, onNewActivity, onEditActi
 // ============================================================================
 // 12. MODALS (SIGN-OFF, NEW EVENT, ACTIVITY EDITOR, INVITE TRAINEE, FIREBASE)
 // ============================================================================
+function ActivityFormModal({ mode, initialActivity, onSave, onClose }) {
+  const [title, setTitle] = useState(initialActivity?.title || '');
+  const [category, setCategory] = useState(initialActivity?.category || 'Safety');
+  const [description, setDescription] = useState(initialActivity?.description || '');
+  const [defaultRefresherMonths, setDefaultRefresherMonths] = useState(
+    initialActivity?.defaultRefresherMonths || 12
+  );
+  const [skills, setSkills] = useState(
+    initialActivity?.skills?.length
+      ? initialActivity.skills
+      : [{ id: `sk-${Date.now()}-1`, name: '', order: 1 }]
+  );
+
+  const addSkillRow = () => {
+    setSkills((prev) => [
+      ...prev,
+      {
+        id: `sk-${Date.now()}-${prev.length + 1}`,
+        name: '',
+        order: prev.length + 1
+      }
+    ]);
+  };
+
+  const updateSkillName = (id, name) => {
+    setSkills((prev) =>
+      prev.map((s) => (s.id === id ? { ...s, name } : s))
+    );
+  };
+
+  const removeSkill = (id) => {
+    if (skills.length <= 1) return;
+    setSkills((prev) => prev.filter((s) => s.id !== id));
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const cleanedSkills = skills
+      .filter((s) => s.name.trim())
+      .map((s, idx) => ({
+        ...s,
+        name: s.name.trim(),
+        order: idx + 1
+      }));
+
+    if (!title.trim() || cleanedSkills.length === 0) return;
+
+    onSave({
+      id: initialActivity?.id || `act-${Date.now()}`,
+      title: title.trim(),
+      category: category.trim() || 'General',
+      description: description.trim(),
+      defaultRefresherMonths: Number(defaultRefresherMonths) || 12,
+      skills: cleanedSkills
+    });
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
+      <form
+        onSubmit={handleSubmit}
+        className="bg-white dark:bg-slate-900 w-full max-w-md rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-xl space-y-3.5 max-h-[90vh] overflow-y-auto"
+      >
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-bold">
+            {mode === 'create' ? 'New Training Activity' : 'Edit Training Activity'}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 text-slate-400 hover:text-slate-600"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold mb-1">Activity Title</label>
+          <input
+            required
+            type="text"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="e.g., Field Navigation & Safety"
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+          />
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <div>
+            <label className="block text-xs font-semibold mb-1">Category</label>
+            <input
+              type="text"
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">
+              Refresher (Months)
+            </label>
+            <input
+              type="number"
+              min="1"
+              max="60"
+              value={defaultRefresherMonths}
+              onChange={(e) => setDefaultRefresherMonths(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold mb-1">Description</label>
+          <input
+            type="text"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Brief competency summary..."
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+          />
+        </div>
+
+        <div>
+          <div className="flex items-center justify-between mb-1.5">
+            <label className="text-xs font-semibold">Required Skills</label>
+            <button
+              type="button"
+              onClick={addSkillRow}
+              className="text-xs font-bold text-emerald-600 dark:text-emerald-400"
+            >
+              + Add Skill
+            </button>
+          </div>
+          <div className="space-y-2">
+            {skills.map((sk, idx) => (
+              <div key={sk.id} className="flex items-center gap-2">
+                <input
+                  required
+                  type="text"
+                  value={sk.name}
+                  onChange={(e) => updateSkillName(sk.id, e.target.value)}
+                  placeholder={`Skill #${idx + 1}`}
+                  className="flex-1 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+                />
+                {skills.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => removeSkill(sk.id)}
+                    className="p-2 text-slate-400 hover:text-rose-500"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex gap-2 pt-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+          >
+            Save Activity
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
 // 9. PROFILES DIRECTORY & INDIVIDUAL TRAINEE PROFILE VIEW
 function InviteTraineeModal({
   activeOrg,
