@@ -2873,6 +2873,137 @@ function ManageActivitiesView({ activeOrg, activities, onNewActivity, onEditActi
 // ============================================================================
 // 12. MODALS (SIGN-OFF, NEW EVENT, ACTIVITY EDITOR, INVITE TRAINEE, FIREBASE)
 // ============================================================================
+function NewEventModal({ trainees, leadAssessorId, onSave, onClose }) {
+  const [title, setTitle] = useState('');
+  const [date, setDate] = useState(todayISO());
+  const [location, setLocation] = useState('');
+  const [description, setDescription] = useState('');
+  const [selectedIds, setSelectedIds] = useState(trainees.map((t) => t.id));
+
+  const toggleTrainee = (id) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    if (!title.trim()) return;
+    onSave({
+      id: `ev-${Date.now()}`,
+      title: title.trim(),
+      date,
+      location: location.trim(),
+      description: description.trim(),
+      traineeIds: selectedIds,
+      leadAssessorId
+    });
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
+      <form
+        onSubmit={handleSubmit}
+        className="bg-white dark:bg-slate-900 w-full max-w-md rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-xl space-y-3.5 max-h-[90vh] overflow-y-auto"
+      >
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-bold">Create Assessment Event</h2>
+          <button type="button" onClick={onClose} className="p-1 text-slate-400">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold mb-1">Event Title</label>
+          <input
+            required
+            type="text"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="e.g., Field Assessment Session"
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+          />
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <div>
+            <label className="block text-xs font-semibold mb-1">Date</label>
+            <input
+              required
+              type="date"
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Location</label>
+            <input
+              type="text"
+              value={location}
+              onChange={(e) => setLocation(e.target.value)}
+              placeholder="Optional"
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold mb-1">Description</label>
+          <input
+            type="text"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Scope or equipment notes..."
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+          />
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold mb-1.5">
+            Allocate Trainees ({selectedIds.length})
+          </label>
+          <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+            {trainees.map((t) => {
+              const checked = selectedIds.includes(t.id);
+              return (
+                <button
+                  type="button"
+                  key={t.id}
+                  onClick={() => toggleTrainee(t.id)}
+                  className={`w-full text-left px-3 py-2 rounded-xl border text-xs font-semibold flex items-center justify-between ${
+                    checked
+                      ? 'bg-emerald-50 border-emerald-300 text-emerald-900 dark:bg-emerald-950/50 dark:border-emerald-700 dark:text-emerald-200'
+                      : 'bg-slate-50 border-slate-200 text-slate-600 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  <span>{t.name}</span>
+                  {checked && <Check className="w-4 h-4 text-emerald-600" />}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="flex gap-2 pt-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+          >
+            Create Event
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
 function ActivityFormModal({ mode, initialActivity, onSave, onClose }) {
   const [title, setTitle] = useState(initialActivity?.title || '');
   const [category, setCategory] = useState(initialActivity?.category || 'Safety');
