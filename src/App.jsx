@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { initializeApp, getApps, getApp } from 'firebase/app';
+import { initializeApp, getApps } from 'firebase/app';
 import {
   getAuth,
   onAuthStateChanged,
@@ -15,7 +15,6 @@ import {
   collection,
   doc,
   getDoc,
-  getDocs,
   setDoc,
   updateDoc,
   deleteDoc,
@@ -62,14 +61,14 @@ import {
 } from 'lucide-react';
 
 // ============================================================================
-// 1. CONSTANTS, STORAGE KEYS & SERVER-SIDE FIRESTORE SECURITY RULES
+// 1. CONSTANTS, STORAGE KEYS & MULTI-ORG FIRESTORE SECURITY RULES
 // ============================================================================
 const STORAGE_KEYS = {
-  CONFIG: 'skilltrack_firebase_config_v2',
-  CACHE: 'skilltrack_offline_cache_v2',
-  QUEUE: 'skilltrack_pending_queue_v2',
-  THEME: 'skilltrack_dark_mode_v2',
-  MAGIC_EMAIL: 'skilltrack_magic_link_email_v2'
+  CONFIG: 'skilltrack_firebase_config_v3',
+  CACHE: 'skilltrack_offline_cache_v3',
+  QUEUE: 'skilltrack_pending_queue_v3',
+  THEME: 'skilltrack_dark_mode_v3',
+  MAGIC_EMAIL: 'skilltrack_magic_link_email_v3'
 };
 
 const DEFAULT_FIREBASE_CONFIG = {
@@ -81,8 +80,9 @@ const DEFAULT_FIREBASE_CONFIG = {
   appId: ''
 };
 
-// Copyable Firestore Security Rules enforcing Multi-Organisation Tenancy,
-// Assessor-only writes, Trainee self-only profile reads, and Invite-only Trainee signup
+// Server-side Firestore Security Rules enforcing Multi-Organisation Tenancy,
+// Assessor/Admin org writes, Admin-only org config/settings, Trainee self-only
+// profile reads, and Invite-only Trainee registration.
 const FIRESTORE_RULES_TEXT = `rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -107,28 +107,35 @@ service cloud.firestore {
       return hasUserDoc() && currentUserData().organisationId == orgId;
     }
 
-    function isAssessorInOrg(orgId) {
-      return sameOrg(orgId) && currentUserData().role == 'assessor';
+    function isAdminInOrg(orgId) {
+      return sameOrg(orgId) && currentUserData().role == 'admin';
+    }
+
+    function canAssessInOrg(orgId) {
+      return sameOrg(orgId) && (
+        currentUserData().role == 'assessor' ||
+        currentUserData().role == 'admin'
+      );
     }
 
     // Organisations
     match /organisations/{orgId} {
       allow read: if sameOrg(orgId);
       allow create: if isSignedIn() && request.resource.data.createdBy == request.auth.uid;
-      allow update, delete: if isAssessorInOrg(orgId);
+      allow update, delete: if isAdminInOrg(orgId);
     }
 
-    // Users (Assessor sees all in org; Trainee sees ONLY own profile)
+    // Users (Admin/Assessor see org users; Trainee sees ONLY own profile)
     match /users/{userId} {
       allow read: if isSignedIn() && (
         request.auth.uid == userId ||
-        isAssessorInOrg(resource.data.organisationId)
+        canAssessInOrg(resource.data.organisationId)
       );
 
-      // Assessor self-registration OR Invite-backed Trainee registration
+      // New Org Admin/Assessor creation OR Invite-backed Trainee creation
       allow create: if isSignedIn() && request.auth.uid == userId && (
         (
-          request.resource.data.role == 'assessor' &&
+          (request.resource.data.role == 'admin' || request.resource.data.role == 'assessor') &&
           request.resource.data.organisationId is string
         ) ||
         (
@@ -140,64 +147,59 @@ service cloud.firestore {
         )
       );
 
-      allow update, delete: if isAssessorInOrg(resource.data.organisationId);
+      allow update, delete: if isAdminInOrg(resource.data.organisationId);
     }
 
     // Single-use time-limited Trainee Invites
     match /invites/{token} {
-      // Allow lookup by token link before auth or by org assessor
       allow get: if true;
-      allow list: if isSignedIn() && isAssessorInOrg(resource.data.organisationId);
-      allow create: if isSignedIn() && isAssessorInOrg(request.resource.data.organisationId);
+      allow list: if isSignedIn() && canAssessInOrg(resource.data.organisationId);
+      allow create: if isSignedIn() && canAssessInOrg(request.resource.data.organisationId);
       allow update: if isSignedIn() && (
-        isAssessorInOrg(resource.data.organisationId) ||
+        canAssessInOrg(resource.data.organisationId) ||
         (
           resource.data.status == 'pending' &&
           request.resource.data.status == 'accepted' &&
           request.resource.data.acceptedBy == request.auth.uid
         )
       );
-      allow delete: if isSignedIn() && isAssessorInOrg(resource.data.organisationId);
+      allow delete: if isSignedIn() && canAssessInOrg(resource.data.organisationId);
     }
 
     // Organisation-scoped Activities
     match /activities/{activityId} {
       allow read: if sameOrg(resource.data.organisationId);
-      allow create: if isAssessorInOrg(request.resource.data.organisationId);
-      allow update, delete: if isAssessorInOrg(resource.data.organisationId);
+      allow create, update, delete: if canAssessInOrg(request.resource.data.organisationId);
     }
 
     // Organisation-scoped Assessment Events
     match /assessmentEvents/{eventId} {
       allow read: if sameOrg(resource.data.organisationId);
-      allow create: if isAssessorInOrg(request.resource.data.organisationId);
-      allow update, delete: if isAssessorInOrg(resource.data.organisationId);
+      allow create, update, delete: if canAssessInOrg(request.resource.data.organisationId);
     }
 
-    // Organisation-scoped Skill Demonstrations (Trainee reads own; Assessor reads/writes org)
+    // Organisation-scoped Skill Demonstrations
     match /skillDemonstrations/{demoId} {
       allow read: if sameOrg(resource.data.organisationId) && (
-        isAssessorInOrg(resource.data.organisationId) ||
+        canAssessInOrg(resource.data.organisationId) ||
         resource.data.traineeId == request.auth.uid
       );
-      allow create: if isAssessorInOrg(request.resource.data.organisationId);
-      allow update, delete: if isAssessorInOrg(resource.data.organisationId);
+      allow create, update, delete: if canAssessInOrg(request.resource.data.organisationId);
     }
 
-    // Organisation-scoped Activity Sign-Offs (Trainee reads own; Assessor reads/writes org)
+    // Organisation-scoped Activity Sign-Offs
     match /activitySignoffs/{signoffId} {
       allow read: if sameOrg(resource.data.organisationId) && (
-        isAssessorInOrg(resource.data.organisationId) ||
+        canAssessInOrg(resource.data.organisationId) ||
         resource.data.traineeId == request.auth.uid
       );
-      allow create: if isAssessorInOrg(request.resource.data.organisationId);
-      allow update, delete: if isAssessorInOrg(resource.data.organisationId);
+      allow create, update, delete: if canAssessInOrg(request.resource.data.organisationId);
     }
   }
 }`;
 
 // ============================================================================
-// 2. DATE HELPERS & MULTI-ORGANISATION SEED DATA
+// 2. DATE HELPERS & GENERIC MULTI-ORGANISATION PLACEHOLDER DATA
 // ============================================================================
 const todayDateObj = () => new Date();
 const toISODate = (d) => {
@@ -230,231 +232,240 @@ const formatFriendlyDate = (isoDate) => {
 
 const SEED_ORGANISATIONS = [
   {
-    id: 'org-alpine',
-    name: 'Alpine & Logistics Operations',
+    id: 'org-northstar',
+    name: 'Northstar Logistics',
     createdAt: addDaysISO(-180),
-    createdBy: 'usr-assessor-1'
+    createdBy: 'usr-ns-admin'
   },
   {
     id: 'org-harbour',
-    name: 'Harbour Marine Services',
+    name: 'Harbour Freight Operations',
     createdAt: addDaysISO(-90),
-    createdBy: 'usr-harbour-assessor'
+    createdBy: 'usr-hf-admin'
   }
 ];
 
 const SEED_USERS = [
   {
-    id: 'usr-assessor-1',
-    organisationId: 'org-alpine',
-    name: 'Sarah Jenkins',
-    email: 'sarah.jenkins@alpineops.org',
-    role: 'assessor',
-    department: 'Safety & Operations',
-    avatar: 'SJ'
+    id: 'usr-ns-admin',
+    organisationId: 'org-northstar',
+    name: 'Jordan Taylor',
+    email: 'jordan.taylor@northstar.example',
+    role: 'admin',
+    department: 'Operations & Systems',
+    avatar: 'JT'
   },
   {
-    id: 'usr-trainee-1',
-    organisationId: 'org-alpine',
-    name: 'Marcus Vance',
-    email: 'marcus.vance@alpineops.org',
+    id: 'usr-ns-assessor',
+    organisationId: 'org-northstar',
+    name: 'Sam Patel',
+    email: 'sam.patel@northstar.example',
+    role: 'assessor',
+    department: 'Field Safety',
+    avatar: 'SP'
+  },
+  {
+    id: 'usr-ns-trainee-1',
+    organisationId: 'org-northstar',
+    name: 'Casey Morgan',
+    email: 'casey.morgan@northstar.example',
     role: 'trainee',
     department: 'Warehouse Ops',
-    avatar: 'MV'
+    avatar: 'CM'
   },
   {
-    id: 'usr-trainee-2',
-    organisationId: 'org-alpine',
-    name: 'Elena Rostova',
-    email: 'elena.rostova@alpineops.org',
+    id: 'usr-ns-trainee-2',
+    organisationId: 'org-northstar',
+    name: 'Riley Chen',
+    email: 'riley.chen@northstar.example',
     role: 'trainee',
-    department: 'Site Logistics',
-    avatar: 'ER'
+    department: 'Dispatch',
+    avatar: 'RC'
   },
   {
-    id: 'usr-harbour-assessor',
+    id: 'usr-hf-admin',
     organisationId: 'org-harbour',
-    name: 'Captain Liam Reid',
-    email: 'liam.reid@harbourmarine.org',
-    role: 'assessor',
-    department: 'Port Safety',
-    avatar: 'LR'
+    name: 'Morgan Brooks',
+    email: 'morgan.brooks@harbourfreight.example',
+    role: 'admin',
+    department: 'Terminal Operations',
+    avatar: 'MB'
   },
   {
-    id: 'usr-harbour-trainee',
+    id: 'usr-hf-trainee',
     organisationId: 'org-harbour',
-    name: 'Maya Lin',
-    email: 'maya.lin@harbourmarine.org',
+    name: 'Taylor Quinn',
+    email: 'taylor.quinn@harbourfreight.example',
     role: 'trainee',
-    department: 'Deck Crew',
-    avatar: 'ML'
+    department: 'Quay Crew',
+    avatar: 'TQ'
   }
 ];
 
 const SEED_ACTIVITIES = [
   {
-    id: 'act-fire-safety',
-    organisationId: 'org-alpine',
-    title: 'Fire Safety & Emergency Evacuation',
+    id: 'act-fire-evac',
+    organisationId: 'org-northstar',
+    title: 'Emergency Evacuation & Extinguisher Use',
     category: 'Safety Compliance',
-    description: 'Facility alarm response, extinguisher deployment, and safe muster point evacuation.',
+    description: 'Alarm response, extinguisher selection, and assembly point verification.',
     defaultRefresherMonths: 12,
     skills: [
-      { id: 'sk-fs-1', name: 'Identify fire classes & select extinguisher (PASS method)', order: 1 },
-      { id: 'sk-fs-2', name: 'Execute zone sweep & clear work area calmly', order: 2 },
-      { id: 'sk-fs-3', name: 'Lead headcount & report status at Muster Point A', order: 3 }
+      { id: 'sk-fe-1', name: 'Identify hazard type & apply PASS extinguisher steps', order: 1 },
+      { id: 'sk-fe-2', name: 'Sweep assigned zone & guide staff calmly', order: 2 },
+      { id: 'sk-fe-3', name: 'Complete headcount at Assembly Point A', order: 3 }
     ]
   },
   {
-    id: 'act-forklift',
-    organisationId: 'org-alpine',
-    title: 'Counterbalance Forklift Operation',
+    id: 'act-pallet-jack',
+    organisationId: 'org-northstar',
+    title: 'Powered Pallet Mover Operation',
     category: 'Equipment Competency',
-    description: 'Pre-shift inspection, load handling, narrow-aisle maneuvering, and safe parking.',
+    description: 'Pre-use inspection, load stability, aisle navigation, and safe parking.',
     defaultRefresherMonths: 12,
     skills: [
-      { id: 'sk-fl-1', name: 'Complete pre-shift safety & hydraulic inspection checklist', order: 1 },
-      { id: 'sk-fl-2', name: 'Verify load center rating & lift/lower pallet smoothly', order: 2 },
-      { id: 'sk-fl-3', name: 'Navigate slalom course with horn & spotter awareness', order: 3 },
-      { id: 'sk-fl-4', name: 'Park, lower forks to floor, set brake & chock wheels', order: 4 }
+      { id: 'sk-pm-1', name: 'Complete pre-shift battery, brake & fork check', order: 1 },
+      { id: 'sk-pm-2', name: 'Confirm load weight & lift/lower smoothly', order: 2 },
+      { id: 'sk-pm-3', name: 'Navigate tight aisles with horn & sightlines', order: 3 },
+      { id: 'sk-pm-4', name: 'Park in bay, lower forks & engage parking brake', order: 4 }
     ]
   },
   {
     id: 'act-first-aid',
-    organisationId: 'org-alpine',
-    title: 'Workplace First Aid & AED',
+    organisationId: 'org-northstar',
+    title: 'Workplace First Aid & AED Response',
     category: 'Medical Response',
-    description: 'Primary scene assessment, adult CPR cycles, and automated external defibrillator use.',
+    description: 'Scene check, adult CPR cycles, and AED pad placement.',
     defaultRefresherMonths: 6,
     skills: [
-      { id: 'sk-fa-1', name: 'Assess scene safety & check responsiveness / airway', order: 1 },
-      { id: 'sk-fa-2', name: 'Perform 2-minute adult CPR compression & rescue cycle', order: 2 },
-      { id: 'sk-fa-3', name: 'Apply AED pads correctly & follow shock safety prompts', order: 3 }
+      { id: 'sk-fa-1', name: 'Check scene safety & responsiveness / breathing', order: 1 },
+      { id: 'sk-fa-2', name: 'Perform effective chest compressions & rescue breaths', order: 2 },
+      { id: 'sk-fa-3', name: 'Place AED pads & follow device prompts safely', order: 3 }
     ]
   },
   {
-    id: 'act-marine-winch',
+    id: 'act-berth-lines',
     organisationId: 'org-harbour',
-    title: 'Mooring Winch & Line Handling',
-    category: 'Marine Deck Ops',
-    description: 'Safe tension control, snap-back zone awareness, and berthing communication.',
+    title: 'Mooring Line & Winch Safety',
+    category: 'Terminal Operations',
+    description: 'Line inspection, snap-back awareness, and clear deck signals.',
     defaultRefresherMonths: 12,
     skills: [
-      { id: 'sk-mw-1', name: 'Inspect mooring lines & clear snap-back hazard zones', order: 1 },
-      { id: 'sk-mw-2', name: 'Operate hydraulic drum brake under bridge commands', order: 2 }
+      { id: 'sk-ml-1', name: 'Inspect lines & stay clear of snap-back zones', order: 1 },
+      { id: 'sk-ml-2', name: 'Coordinate tension & brake release with lead', order: 2 }
     ]
   }
 ];
 
 const SEED_EVENTS = [
   {
-    id: 'ev-today-practical',
-    organisationId: 'org-alpine',
-    title: 'Morning Forklift & Fire Bay Practical',
+    id: 'ev-ns-today',
+    organisationId: 'org-northstar',
+    title: 'Morning Equipment & Evacuation Practical',
     date: todayISO(),
-    location: 'North Bay & Muster Point A',
-    description: 'Practical skill demonstrations for allocated warehouse and logistics trainees.',
-    traineeIds: ['usr-trainee-1', 'usr-trainee-2'],
-    leadAssessorId: 'usr-assessor-1'
+    location: 'Bay 2 & Assembly Point A',
+    description: 'Hands-on skill checks for scheduled team members.',
+    traineeIds: ['usr-ns-trainee-1', 'usr-ns-trainee-2'],
+    leadAssessorId: 'usr-ns-assessor'
   },
   {
-    id: 'ev-next-week-aid',
-    organisationId: 'org-alpine',
-    title: 'First Aid & AED Refresher Assessment',
+    id: 'ev-ns-next-week',
+    organisationId: 'org-northstar',
+    title: 'First Aid & AED Refresher Session',
     date: addDaysISO(7),
-    location: 'Training Room B',
-    description: 'Refresher evaluations and new trainee sign-offs.',
-    traineeIds: ['usr-trainee-2'],
-    leadAssessorId: 'usr-assessor-1'
+    location: 'Training Room 1',
+    description: 'Refresher evaluations and sign-off reviews.',
+    traineeIds: ['usr-ns-trainee-2'],
+    leadAssessorId: 'usr-ns-assessor'
   },
   {
-    id: 'ev-harbour-berth',
+    id: 'ev-hf-today',
     organisationId: 'org-harbour',
-    title: 'Pier 4 Berthing & Winch Drill',
+    title: 'Berth 3 Mooring & Safety Check',
     date: todayISO(),
-    location: 'Pier 4 Berth',
-    description: 'Quarterly deck crew competency check.',
-    traineeIds: ['usr-harbour-trainee'],
-    leadAssessorId: 'usr-harbour-assessor'
+    location: 'Berth 3',
+    description: 'Scheduled terminal competency check.',
+    traineeIds: ['usr-hf-trainee'],
+    leadAssessorId: 'usr-hf-admin'
   }
 ];
 
 const SEED_DEMOS = [
   {
     id: 'demo-1',
-    organisationId: 'org-alpine',
-    traineeId: 'usr-trainee-1',
-    activityId: 'act-fire-safety',
-    skillId: 'sk-fs-1',
-    date: addDaysISO(-45),
-    assessorId: 'usr-assessor-1',
-    assessorName: 'Sarah Jenkins',
-    notes: 'Clean PASS demonstration'
+    organisationId: 'org-northstar',
+    traineeId: 'usr-ns-trainee-1',
+    activityId: 'act-fire-evac',
+    skillId: 'sk-fe-1',
+    date: addDaysISO(-40),
+    assessorId: 'usr-ns-assessor',
+    assessorName: 'Sam Patel',
+    notes: ''
   },
   {
     id: 'demo-2',
-    organisationId: 'org-alpine',
-    traineeId: 'usr-trainee-1',
-    activityId: 'act-fire-safety',
-    skillId: 'sk-fs-2',
-    date: addDaysISO(-45),
-    assessorId: 'usr-assessor-1',
-    assessorName: 'Sarah Jenkins',
+    organisationId: 'org-northstar',
+    traineeId: 'usr-ns-trainee-1',
+    activityId: 'act-fire-evac',
+    skillId: 'sk-fe-2',
+    date: addDaysISO(-40),
+    assessorId: 'usr-ns-assessor',
+    assessorName: 'Sam Patel',
     notes: ''
   },
   {
     id: 'demo-3',
-    organisationId: 'org-alpine',
-    traineeId: 'usr-trainee-1',
-    activityId: 'act-fire-safety',
-    skillId: 'sk-fs-3',
-    date: addDaysISO(-45),
-    assessorId: 'usr-assessor-1',
-    assessorName: 'Sarah Jenkins',
+    organisationId: 'org-northstar',
+    traineeId: 'usr-ns-trainee-1',
+    activityId: 'act-fire-evac',
+    skillId: 'sk-fe-3',
+    date: addDaysISO(-40),
+    assessorId: 'usr-ns-assessor',
+    assessorName: 'Sam Patel',
     notes: ''
   },
   {
     id: 'demo-4',
-    organisationId: 'org-alpine',
-    traineeId: 'usr-trainee-1',
-    activityId: 'act-forklift',
-    skillId: 'sk-fl-1',
-    date: addDaysISO(-5),
-    assessorId: 'usr-assessor-1',
-    assessorName: 'Sarah Jenkins',
-    notes: 'Spotted tire pressure check'
+    organisationId: 'org-northstar',
+    traineeId: 'usr-ns-trainee-1',
+    activityId: 'act-pallet-jack',
+    skillId: 'sk-pm-1',
+    date: addDaysISO(-4),
+    assessorId: 'usr-ns-assessor',
+    assessorName: 'Sam Patel',
+    notes: ''
   },
   {
     id: 'demo-5',
-    organisationId: 'org-alpine',
-    traineeId: 'usr-trainee-2',
+    organisationId: 'org-northstar',
+    traineeId: 'usr-ns-trainee-2',
     activityId: 'act-first-aid',
     skillId: 'sk-fa-1',
-    date: addDaysISO(-210),
-    assessorId: 'usr-assessor-1',
-    assessorName: 'Sarah Jenkins',
+    date: addDaysISO(-200),
+    assessorId: 'usr-ns-assessor',
+    assessorName: 'Sam Patel',
     notes: ''
   },
   {
     id: 'demo-6',
-    organisationId: 'org-alpine',
-    traineeId: 'usr-trainee-2',
+    organisationId: 'org-northstar',
+    traineeId: 'usr-ns-trainee-2',
     activityId: 'act-first-aid',
     skillId: 'sk-fa-2',
-    date: addDaysISO(-210),
-    assessorId: 'usr-assessor-1',
-    assessorName: 'Sarah Jenkins',
+    date: addDaysISO(-200),
+    assessorId: 'usr-ns-assessor',
+    assessorName: 'Sam Patel',
     notes: ''
   },
   {
     id: 'demo-7',
-    organisationId: 'org-alpine',
-    traineeId: 'usr-trainee-2',
+    organisationId: 'org-northstar',
+    traineeId: 'usr-ns-trainee-2',
     activityId: 'act-first-aid',
     skillId: 'sk-fa-3',
-    date: addDaysISO(-210),
-    assessorId: 'usr-assessor-1',
-    assessorName: 'Sarah Jenkins',
+    date: addDaysISO(-200),
+    assessorId: 'usr-ns-assessor',
+    assessorName: 'Sam Patel',
     notes: ''
   }
 ];
@@ -462,38 +473,38 @@ const SEED_DEMOS = [
 const SEED_SIGNOFFS = [
   {
     id: 'so-1',
-    organisationId: 'org-alpine',
-    traineeId: 'usr-trainee-1',
-    activityId: 'act-fire-safety',
-    date: addDaysISO(-45),
-    assessorId: 'usr-assessor-1',
-    assessorName: 'Sarah Jenkins',
-    refresherDate: addDaysISO(320),
-    notes: 'Full sign-off completed during evacuation drill.'
+    organisationId: 'org-northstar',
+    traineeId: 'usr-ns-trainee-1',
+    activityId: 'act-fire-evac',
+    date: addDaysISO(-40),
+    assessorId: 'usr-ns-assessor',
+    assessorName: 'Sam Patel',
+    refresherDate: addDaysISO(325),
+    notes: 'Completed during drill.'
   },
   {
     id: 'so-2',
-    organisationId: 'org-alpine',
-    traineeId: 'usr-trainee-2',
+    organisationId: 'org-northstar',
+    traineeId: 'usr-ns-trainee-2',
     activityId: 'act-first-aid',
-    date: addDaysISO(-210),
-    assessorId: 'usr-assessor-1',
-    assessorName: 'Sarah Jenkins',
-    refresherDate: addDaysISO(-14),
-    notes: '6-month refresher now overdue.'
+    date: addDaysISO(-200),
+    assessorId: 'usr-ns-assessor',
+    assessorName: 'Sam Patel',
+    refresherDate: addDaysISO(-15),
+    notes: 'Refresher overdue.'
   }
 ];
 
 const SEED_INVITES = [
   {
-    token: 'INV-ALPINE-DEMO',
-    organisationId: 'org-alpine',
-    organisationName: 'Alpine & Logistics Operations',
-    email: 'new.trainee@alpineops.org',
-    invitedName: 'Jordan Taylor',
-    department: 'Field Operations',
-    invitedBy: 'usr-assessor-1',
-    invitedByName: 'Sarah Jenkins',
+    token: 'INV-NORTHSTAR-SAMPLE',
+    organisationId: 'org-northstar',
+    organisationName: 'Northstar Logistics',
+    email: 'new.member@northstar.example',
+    invitedName: 'Drew Foster',
+    department: 'Warehouse Ops',
+    invitedBy: 'usr-ns-assessor',
+    invitedByName: 'Sam Patel',
     status: 'pending',
     createdAt: new Date().toISOString(),
     expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString()
@@ -585,10 +596,10 @@ class SkillTrackFirebaseClient {
     }
 
     const orgId = currentUser.organisationId;
-    const isAssessor = currentUser.role === 'assessor';
+    const canAssess =
+      currentUser.role === 'assessor' || currentUser.role === 'admin';
     const unsubs = [];
 
-    // Organisation document
     unsubs.push(
       onSnapshot(
         doc(this.db, 'organisations', orgId),
@@ -601,8 +612,7 @@ class SkillTrackFirebaseClient {
       )
     );
 
-    // Users: Assessors subscribe to entire org; Trainees subscribe ONLY to their own user doc
-    if (isAssessor) {
+    if (canAssess) {
       unsubs.push(
         onSnapshot(
           query(collection(this.db, 'users'), where('organisationId', '==', orgId)),
@@ -626,7 +636,6 @@ class SkillTrackFirebaseClient {
       );
     }
 
-    // Activities & Events scoped to organisationId
     ['activities', 'assessmentEvents'].forEach((colName) => {
       unsubs.push(
         onSnapshot(
@@ -639,9 +648,8 @@ class SkillTrackFirebaseClient {
       );
     });
 
-    // Demos & Signoffs: Assessors get org-wide; Trainees get only their own records
     ['skillDemonstrations', 'activitySignoffs'].forEach((colName) => {
-      const q = isAssessor
+      const q = canAssess
         ? query(collection(this.db, colName), where('organisationId', '==', orgId))
         : query(
             collection(this.db, colName),
@@ -659,8 +667,7 @@ class SkillTrackFirebaseClient {
       );
     });
 
-    // Invites: Assessors get org invites
-    if (isAssessor) {
+    if (canAssess) {
       unsubs.push(
         onSnapshot(
           query(collection(this.db, 'invites'), where('organisationId', '==', orgId)),
@@ -748,7 +755,7 @@ class SkillTrackFirebaseClient {
 // ============================================================================
 // 5. ERROR BOUNDARY FOR RESILIENT MOBILE RENDERING
 // ============================================================================
-class AppErrorBoundary extends React.Component {
+class ErrorBoundary extends React.Component {
   constructor(props) {
     super(props);
     this.state = { hasError: false, errorMessage: '' };
@@ -776,6 +783,7 @@ class AppErrorBoundary extends React.Component {
             </div>
             <p className="text-sm text-slate-600">{this.state.errorMessage}</p>
             <button
+              type="button"
               onClick={() => window.location.reload()}
               className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white font-semibold text-sm"
             >
@@ -794,24 +802,24 @@ class AppErrorBoundary extends React.Component {
 // ============================================================================
 export default function App() {
   return (
-    <AppErrorBoundary>
+    <ErrorBoundary>
       <SkillTrackApp />
-    </AppErrorBoundary>
+    </ErrorBoundary>
   );
 }
 
 function SkillTrackApp() {
-  // Load persisted Firebase config
   const [firebaseConfig, setFirebaseConfig] = useState(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEYS.CONFIG);
-      return saved ? { ...DEFAULT_FIREBASE_CONFIG, ...JSON.parse(saved) } : DEFAULT_FIREBASE_CONFIG;
+      return saved
+        ? { ...DEFAULT_FIREBASE_CONFIG, ...JSON.parse(saved) }
+        : DEFAULT_FIREBASE_CONFIG;
     } catch (_) {
       return DEFAULT_FIREBASE_CONFIG;
     }
   });
 
-  // Load cached offline snapshot if present
   const cachedSnapshot = useMemo(() => {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.CACHE);
@@ -821,7 +829,6 @@ function SkillTrackApp() {
     }
   }, []);
 
-  // Theme state
   const [darkMode, setDarkMode] = useState(() => {
     try {
       return localStorage.getItem(STORAGE_KEYS.THEME) === 'true';
@@ -836,7 +843,6 @@ function SkillTrackApp() {
     } catch (_) {}
   }, [darkMode]);
 
-  // Network & Offline Queue state
   const [browserOnline, setBrowserOnline] = useState(
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
@@ -853,7 +859,6 @@ function SkillTrackApp() {
   });
   const [isSyncing, setIsSyncing] = useState(false);
 
-  // Core multi-tenant domain state
   const [organisations, setOrganisations] = useState(
     cachedSnapshot?.organisations || SEED_ORGANISATIONS
   );
@@ -881,6 +886,20 @@ function SkillTrackApp() {
   const [showSetupModal, setShowSetupModal] = useState(false);
   const [toast, setToast] = useState(null);
 
+  // Role flags:
+  // - isAdmin: only true for 'admin' (controls Firebase Setup / Live access)
+  // - isAssessor: true for 'assessor' or 'admin' (full org assessment & management)
+  const currentRole = currentUser?.role || 'trainee';
+  const isAdmin = currentRole === 'admin';
+  const isAssessor = currentRole === 'assessor' || isAdmin;
+
+  // Ensure non-admins cannot keep the setup modal open
+  useEffect(() => {
+    if (!isAdmin && showSetupModal) {
+      setShowSetupModal(false);
+    }
+  }, [isAdmin, showSetupModal]);
+
   const showToast = useCallback((msg) => {
     setToast(msg);
   }, []);
@@ -891,7 +910,6 @@ function SkillTrackApp() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Persist offline read cache whenever collections update
   useEffect(() => {
     try {
       localStorage.setItem(
@@ -909,14 +927,12 @@ function SkillTrackApp() {
     } catch (_) {}
   }, [organisations, users, activities, events, demos, signoffs, invites]);
 
-  // Persist pending offline mutation queue
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.QUEUE, JSON.stringify(pendingQueue));
     } catch (_) {}
   }, [pendingQueue]);
 
-  // Track online/offline browser events
   useEffect(() => {
     const handleOnline = () => setBrowserOnline(true);
     const handleOffline = () => setBrowserOnline(false);
@@ -928,14 +944,12 @@ function SkillTrackApp() {
     };
   }, []);
 
-  // Firebase client instance
   const firebaseClient = useMemo(
     () => new SkillTrackFirebaseClient(firebaseConfig),
     [firebaseConfig]
   );
   const isFirebaseLive = firebaseClient.isConfigured;
 
-  // Listen to Firebase Auth state when configured
   useEffect(() => {
     if (!isFirebaseLive || !firebaseClient.auth) return;
     const unsub = onAuthStateChanged(firebaseClient.auth, async (fbUser) => {
@@ -956,7 +970,6 @@ function SkillTrackApp() {
     return () => unsub();
   }, [isFirebaseLive, firebaseClient]);
 
-  // Subscribe to real-time Firestore collections strictly scoped to currentUser.organisationId
   useEffect(() => {
     if (!isFirebaseLive || !isOnline || !currentUser?.organisationId) return;
     const unsub = firebaseClient.subscribeForUser(currentUser, {
@@ -975,11 +988,10 @@ function SkillTrackApp() {
     return () => unsub();
   }, [isFirebaseLive, isOnline, currentUser, firebaseClient]);
 
-  // Cross-tab live sync via BroadcastChannel
   const channelRef = useRef(null);
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return;
-    const ch = new BroadcastChannel('skilltrack_live_sync_v2');
+    const ch = new BroadcastChannel('skilltrack_live_sync_v3');
     channelRef.current = ch;
     ch.onmessage = (event) => {
       const payload = event.data;
@@ -1013,7 +1025,6 @@ function SkillTrackApp() {
     [organisations, users, activities, events, demos, signoffs, invites]
   );
 
-  // Flush queued mutations when back online
   const flushQueue = useCallback(async () => {
     if (!isOnline || pendingQueue.length === 0) return;
     setIsSyncing(true);
@@ -1028,7 +1039,7 @@ function SkillTrackApp() {
               await firebaseClient.deleteDocById(item.collection, item.id);
             }
           }
-        } catch (err) {
+        } catch (_) {
           remaining.push(item);
         }
       }
@@ -1049,7 +1060,6 @@ function SkillTrackApp() {
     }
   }, [isOnline]);
 
-  // Helper to apply a mutation locally, broadcast, and sync or queue
   const commitMutation = async ({
     collectionName,
     docId,
@@ -1063,7 +1073,13 @@ function SkillTrackApp() {
       if (!isOnline) {
         setPendingQueue((q) => [
           ...q,
-          { id: `${Date.now()}-${Math.random()}`, collection: collectionName, docId, op, data }
+          {
+            id: `${Date.now()}-${Math.random()}`,
+            collection: collectionName,
+            docId,
+            op,
+            data
+          }
         ]);
       }
       return;
@@ -1072,7 +1088,13 @@ function SkillTrackApp() {
     if (!isOnline) {
       setPendingQueue((q) => [
         ...q,
-        { id: `${Date.now()}-${Math.random()}`, collection: collectionName, docId, op, data }
+        {
+          id: `${Date.now()}-${Math.random()}`,
+          collection: collectionName,
+          docId,
+          op,
+          data
+        }
       ]);
       showToast('Saved offline — will sync when online');
       return;
@@ -1088,7 +1110,13 @@ function SkillTrackApp() {
       console.warn('Sync error, queuing mutation:', err);
       setPendingQueue((q) => [
         ...q,
-        { id: `${Date.now()}-${Math.random()}`, collection: collectionName, docId, op, data }
+        {
+          id: `${Date.now()}-${Math.random()}`,
+          collection: collectionName,
+          docId,
+          op,
+          data
+        }
       ]);
     }
   };
@@ -1101,15 +1129,12 @@ function SkillTrackApp() {
     () => organisations.find((o) => o.id === activeOrgId) || null,
     [organisations, activeOrgId]
   );
-  const isAssessor = currentUser?.role === 'assessor';
 
-  // Strictly scope all entities to currentUser's organisationId
   const orgUsers = useMemo(
     () => (activeOrgId ? users.filter((u) => u.organisationId === activeOrgId) : []),
     [users, activeOrgId]
   );
 
-  // Trainees can ONLY see their own profile; Assessors see all trainees in their org
   const visibleTrainees = useMemo(() => {
     if (!currentUser || !activeOrgId) return [];
     if (isAssessor) {
@@ -1124,15 +1149,12 @@ function SkillTrackApp() {
     [activities, activeOrgId]
   );
 
-  const orgEvents = useMemo(
-    () => {
-      if (!activeOrgId || !currentUser) return [];
-      const scoped = events.filter((e) => e.organisationId === activeOrgId);
-      if (isAssessor) return scoped;
-      return scoped.filter((e) => e.traineeIds?.includes(currentUser.id));
-    },
-    [events, activeOrgId, currentUser, isAssessor]
-  );
+  const orgEvents = useMemo(() => {
+    if (!activeOrgId || !currentUser) return [];
+    const scoped = events.filter((e) => e.organisationId === activeOrgId);
+    if (isAssessor) return scoped;
+    return scoped.filter((e) => e.traineeIds?.includes(currentUser.id));
+  }, [events, activeOrgId, currentUser, isAssessor]);
 
   const orgDemos = useMemo(() => {
     if (!activeOrgId || !currentUser) return [];
@@ -1156,14 +1178,12 @@ function SkillTrackApp() {
     [invites, activeOrgId, isAssessor]
   );
 
-  // Ensure a Trainee is always locked onto their own profile when viewing Profiles
   useEffect(() => {
     if (currentUser && !isAssessor && selectedTraineeId !== currentUser.id) {
       setSelectedTraineeId(currentUser.id);
     }
   }, [currentUser, isAssessor, selectedTraineeId]);
 
-  // Toggle skill demonstration (Assessor only, scoped to activeOrgId)
   const handleToggleSkill = async (traineeId, activityId, skillId) => {
     if (!isAssessor || !currentUser || !activeOrgId) return;
 
@@ -1231,8 +1251,13 @@ function SkillTrackApp() {
     }
   };
 
-  // Save or update full activity sign-off + optional refresher date (Assessor only)
-  const handleSaveSignoff = async ({ traineeId, activityId, date, refresherDate, notes }) => {
+  const handleSaveSignoff = async ({
+    traineeId,
+    activityId,
+    date,
+    refresherDate,
+    notes
+  }) => {
     if (!isAssessor || !currentUser || !activeOrgId) return;
     const signoffId = `so-${activeOrgId}-${traineeId}-${activityId}`;
     const payload = {
@@ -1265,7 +1290,6 @@ function SkillTrackApp() {
     showToast('Activity signed off');
   };
 
-  // Create Assessment Event (Assessor only, scoped to activeOrgId)
   const handleCreateEvent = async (eventData) => {
     if (!isAssessor || !activeOrgId) return;
     const scopedEvent = { ...eventData, organisationId: activeOrgId };
@@ -1284,7 +1308,6 @@ function SkillTrackApp() {
     showToast('Assessment event created');
   };
 
-  // Create or Edit Activity & its Skills (Assessor only, scoped to activeOrgId)
   const handleSaveActivity = async (activityData, isCreate) => {
     if (!isAssessor || !activeOrgId) return;
     const scopedActivity = { ...activityData, organisationId: activeOrgId };
@@ -1306,7 +1329,6 @@ function SkillTrackApp() {
     showToast(isCreate ? 'Activity added' : 'Activity updated');
   };
 
-  // Create single-use time-limited Trainee Invite (Assessor only)
   const handleCreateInvite = async ({ email, invitedName, department, validDays }) => {
     if (!isAssessor || !currentUser || !activeOrgId) return null;
     const randomPart = Math.random().toString(36).substring(2, 8).toUpperCase();
@@ -1345,7 +1367,6 @@ function SkillTrackApp() {
     return inviteRecord;
   };
 
-  // Revoke a pending invite (Assessor only)
   const handleRevokeInvite = async (token) => {
     if (!isAssessor) return;
     const nextInvites = invites.map((inv) =>
@@ -1365,7 +1386,6 @@ function SkillTrackApp() {
     showToast('Invite revoked');
   };
 
-  // Export CSV of competency status strictly for the active organisation & visible trainees
   const handleExportCSV = () => {
     const headers = [
       'Organisation',
@@ -1441,10 +1461,11 @@ function SkillTrackApp() {
     setCurrentUser(null);
     setSelectedTraineeId(null);
     setSelectedEventId(null);
+    setShowSetupModal(false);
     setActiveTab('home');
   };
 
-  // Show Authentication & Invite Acceptance Screen if not signed in
+  // Auth screen never shows Firebase Setup / Live button to unauthenticated visitors
   if (!currentUser) {
     return (
       <div className={darkMode ? 'dark' : ''}>
@@ -1465,39 +1486,11 @@ function SkillTrackApp() {
             showToast(`Signed in as ${user.name}`);
           }}
           onBroadcast={broadcastState}
-          onOpenSetup={() => setShowSetupModal(true)}
           darkMode={darkMode}
           setDarkMode={setDarkMode}
           isOnline={isOnline}
           pendingCount={pendingQueue.length}
         />
-        {showSetupModal && (
-          <FirebaseSetupModal
-            config={firebaseConfig}
-            onSave={(cfg) => {
-              setFirebaseConfig(cfg);
-              try {
-                localStorage.setItem(STORAGE_KEYS.CONFIG, JSON.stringify(cfg));
-              } catch (_) {}
-              setShowSetupModal(false);
-              showToast('Firebase configuration saved');
-            }}
-            onSeed={async () => {
-              await firebaseClient.seedInitialDataIfEmpty({
-                organisations,
-                users,
-                activities,
-                events,
-                demos,
-                signoffs,
-                invites
-              });
-              showToast('Sample data uploaded to Firestore');
-            }}
-            isFirebaseLive={isFirebaseLive}
-            onClose={() => setShowSetupModal(false)}
-          />
-        )}
       </div>
     );
   }
@@ -1505,7 +1498,7 @@ function SkillTrackApp() {
   return (
     <div className={darkMode ? 'dark' : ''}>
       <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 pb-24 transition-colors">
-        {/* Top Mobile Header with Organisation Scope Badge */}
+        {/* Top Mobile Header */}
         <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur border-b border-slate-200 dark:border-slate-800 px-4 py-2.5">
           <div className="max-w-2xl mx-auto flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
@@ -1519,7 +1512,9 @@ function SkillTrackApp() {
                   </span>
                   <span
                     className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-full shrink-0 ${
-                      isAssessor
+                      isAdmin
+                        ? 'bg-violet-100 text-violet-800 dark:bg-violet-950 dark:text-violet-300'
+                        : isAssessor
                         ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
                         : 'bg-sky-100 text-sky-800 dark:bg-sky-950 dark:text-sky-300'
                     }`}
@@ -1535,11 +1530,15 @@ function SkillTrackApp() {
               </div>
             </div>
 
-            {/* Right Controls: Sync/Offline Status, Theme, Logout */}
             <div className="flex items-center gap-1.5 shrink-0">
               <button
+                type="button"
                 onClick={() => setSimulatedOffline((v) => !v)}
-                title={isOnline ? 'Online (tap to simulate offline)' : 'Offline (tap to go online)'}
+                title={
+                  isOnline
+                    ? 'Online (tap to simulate offline)'
+                    : 'Offline (tap to go online)'
+                }
                 className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border transition ${
                   isOnline
                     ? 'bg-emerald-50/80 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
@@ -1561,16 +1560,20 @@ function SkillTrackApp() {
 
               {pendingQueue.length > 0 && isOnline && (
                 <button
+                  type="button"
                   onClick={flushQueue}
                   disabled={isSyncing}
                   title="Sync pending offline updates"
                   className="p-2 rounded-xl bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300"
                 >
-                  <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+                  <RefreshCw
+                    className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`}
+                  />
                 </button>
               )}
 
               <button
+                type="button"
                 onClick={() => setDarkMode((d) => !d)}
                 aria-label="Toggle dark mode"
                 className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 transition"
@@ -1579,6 +1582,7 @@ function SkillTrackApp() {
               </button>
 
               <button
+                type="button"
                 onClick={handleLogout}
                 aria-label="Sign out"
                 title="Sign out"
@@ -1597,6 +1601,7 @@ function SkillTrackApp() {
               currentUser={currentUser}
               activeOrg={activeOrg}
               isAssessor={isAssessor}
+              isAdmin={isAdmin}
               trainees={visibleTrainees}
               activities={orgActivities}
               events={orgEvents}
@@ -1613,7 +1618,9 @@ function SkillTrackApp() {
               }}
               onOpenInvite={() => setInviteModalOpen(true)}
               onExportCSV={handleExportCSV}
-              onOpenSetup={() => setShowSetupModal(true)}
+              onOpenSetup={() => {
+                if (isAdmin) setShowSetupModal(true);
+              }}
             />
           )}
 
@@ -1655,7 +1662,7 @@ function SkillTrackApp() {
           )}
 
           {activeTab === 'manage' && isAssessor && (
-            <ManageActivitiesView
+            <ActivitiesView
               activeOrg={activeOrg}
               activities={orgActivities}
               onNewActivity={() => setActivityModal({ mode: 'create', activity: null })}
@@ -1703,7 +1710,7 @@ function SkillTrackApp() {
         </nav>
 
         {/* Modals */}
-        {signoffModal && (
+        {signoffModal && isAssessor && (
           <SignoffModal
             trainee={visibleTrainees.find((t) => t.id === signoffModal.traineeId)}
             activity={orgActivities.find((a) => a.id === signoffModal.activityId)}
@@ -1741,7 +1748,8 @@ function SkillTrackApp() {
           />
         )}
 
-        {showSetupModal && (
+        {/* Firebase Setup / Live Modal strictly guarded to isAdmin */}
+        {showSetupModal && isAdmin && (
           <FirebaseSetupModal
             config={firebaseConfig}
             onSave={(cfg) => {
@@ -1769,7 +1777,6 @@ function SkillTrackApp() {
           />
         )}
 
-        {/* Toast Notification */}
         {toast && (
           <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900 px-4 py-2.5 rounded-full text-xs font-semibold shadow-lg flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-400 dark:text-emerald-600" />
@@ -1787,6 +1794,7 @@ function SkillTrackApp() {
 function NavButton({ active, icon: Icon, label, onClick }) {
   return (
     <button
+      type="button"
       onClick={onClick}
       className={`flex flex-col items-center justify-center py-1.5 px-3 rounded-xl min-w-[68px] transition ${
         active
@@ -1833,12 +1841,13 @@ function StatusBadge({ status }) {
 }
 
 // ============================================================================
-// 8. HOME DASHBOARD VIEW
+// 8. HOME DASHBOARD VIEW (FIREBASE SETUP / LIVE ONLY FOR ISADMIN)
 // ============================================================================
 function HomeView({
   currentUser,
   activeOrg,
   isAssessor,
+  isAdmin,
   trainees,
   activities,
   events,
@@ -1877,7 +1886,6 @@ function HomeView({
 
   return (
     <div className="space-y-5">
-      {/* Greeting & Quick Actions */}
       <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 shadow-sm">
         <div className="flex items-start justify-between gap-3">
           <div>
@@ -1889,14 +1897,18 @@ function HomeView({
               Welcome back, {currentUser.name.split(' ')[0]}
             </h1>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              {isAssessor
+              {isAdmin
+                ? 'Admin workspace — full assessment permissions plus Firebase configuration.'
+                : isAssessor
                 ? 'Assessor workspace — manage live events, sign-offs, and trainee invites.'
-                : 'Trainee view — inspect your personal competency status and upcoming refreshers.'}
+                : 'Trainee view — inspect your personal competency status and refreshers.'}
             </p>
           </div>
+
           <div className="flex flex-wrap items-center justify-end gap-1.5 shrink-0">
             {isAssessor && (
               <button
+                type="button"
                 onClick={onOpenInvite}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition"
               >
@@ -1905,23 +1917,27 @@ function HomeView({
               </button>
             )}
             <button
+              type="button"
               onClick={onExportCSV}
               className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 transition"
             >
               <Download className="w-3.5 h-3.5" />
               CSV
             </button>
-            <button
-              onClick={onOpenSetup}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300 transition"
-            >
-              <Cloud className="w-3.5 h-3.5" />
-              {isFirebaseLive ? 'Cloud' : 'Setup'}
-            </button>
+            {/* Firebase Setup / Live button is strictly visible only to Admin */}
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={onOpenSetup}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-violet-50 hover:bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300 transition"
+              >
+                <Cloud className="w-3.5 h-3.5" />
+                {isFirebaseLive ? 'Firebase Live' : 'Firebase Setup'}
+              </button>
+            )}
           </div>
         </div>
 
-        {/* Summary KPI Strip */}
         <div className="grid grid-cols-3 gap-2.5 mt-4">
           <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/40 p-3 border border-emerald-100 dark:border-emerald-900/60">
             <div className="text-xl font-bold text-emerald-700 dark:text-emerald-300">
@@ -1950,12 +1966,12 @@ function HomeView({
         </div>
       </div>
 
-      {/* Trainee's Own Competency Snapshot */}
       {!isAssessor && (
         <section className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 shadow-sm">
           <div className="flex items-center justify-between mb-3">
             <h2 className="text-sm font-bold">My Competency Status</h2>
             <button
+              type="button"
               onClick={() => onOpenTrainee(currentUser.id)}
               className="text-xs font-semibold text-emerald-600 dark:text-emerald-400"
             >
@@ -1994,7 +2010,6 @@ function HomeView({
         </section>
       )}
 
-      {/* Overdue Refresher Alerts */}
       {overdueItems.length > 0 && (
         <section className="bg-rose-50/70 dark:bg-rose-950/30 rounded-2xl p-4 border border-rose-200 dark:border-rose-900">
           <div className="flex items-center gap-2 mb-2.5">
@@ -2006,6 +2021,7 @@ function HomeView({
           <div className="space-y-2">
             {overdueItems.map((item) => (
               <button
+                type="button"
                 key={`${item.trainee.id}-${item.activity.id}`}
                 onClick={() => onOpenTrainee(item.trainee.id)}
                 className="w-full text-left bg-white dark:bg-slate-900 rounded-xl p-3 border border-rose-200/80 dark:border-rose-800/70 flex items-center justify-between gap-2 hover:shadow-sm transition"
@@ -2026,7 +2042,6 @@ function HomeView({
         </section>
       )}
 
-      {/* Upcoming Assessment Events */}
       <section className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 shadow-sm">
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-sm font-bold">Assessment Events</h2>
@@ -2042,6 +2057,7 @@ function HomeView({
           <div className="space-y-2.5">
             {events.map((ev) => (
               <button
+                type="button"
                 key={ev.id}
                 onClick={() => onOpenEvent(ev.id)}
                 className="w-full text-left p-3.5 rounded-xl border border-slate-100 dark:border-slate-800 hover:border-emerald-300 dark:hover:border-emerald-700 bg-slate-50/60 dark:bg-slate-800/40 flex items-center justify-between gap-3 transition"
@@ -2079,7 +2095,7 @@ function HomeView({
 }
 
 // ============================================================================
-// 9. PROFILES DIRECTORY (ASSESSOR) & ACCORDION TRAINEE PROFILE VIEW
+// 9. PROFILES DIRECTORY & ACCORDION TRAINEE PROFILE VIEW
 // ============================================================================
 function ProfilesView({
   currentUser,
@@ -2098,11 +2114,8 @@ function ProfilesView({
 }) {
   const [queryText, setQueryText] = useState('');
   const [filterStatus, setFilterStatus] = useState('all');
-
-  // Accordion state: map of activityId -> boolean (all collapsed/hidden by default)
   const [expandedActivities, setExpandedActivities] = useState({});
 
-  // Reset accordion state when switching between trainee profiles
   useEffect(() => {
     setExpandedActivities({});
   }, [selectedTraineeId]);
@@ -2114,7 +2127,6 @@ function ProfilesView({
     }));
   };
 
-  // Strictly enforce profile visibility: Trainees can ONLY view their own profile
   const selectedTrainee = isAssessor
     ? trainees.find((t) => t.id === selectedTraineeId) || null
     : trainees.find((t) => t.id === currentUser.id) || currentUser;
@@ -2122,9 +2134,9 @@ function ProfilesView({
   if (selectedTrainee) {
     return (
       <div className="space-y-4">
-        {/* Back button shown ONLY to Assessors (Trainees cannot browse other profiles) */}
         {isAssessor && (
           <button
+            type="button"
             onClick={() => setSelectedTraineeId(null)}
             className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-emerald-600 py-1.5"
           >
@@ -2133,7 +2145,6 @@ function ProfilesView({
           </button>
         )}
 
-        {/* Profile Header Card */}
         <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 shadow-sm flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white font-bold flex items-center justify-center text-base shrink-0">
@@ -2153,6 +2164,7 @@ function ProfilesView({
             </span>
           ) : (
             <button
+              type="button"
               onClick={onExportCSV}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 shrink-0"
             >
@@ -2162,7 +2174,6 @@ function ProfilesView({
           )}
         </div>
 
-        {/* Helper Hint for Accordion */}
         <div className="flex items-center justify-between px-1">
           <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
             Activities ({activities.length}) — tap an activity to view skills
@@ -2191,7 +2202,6 @@ function ProfilesView({
           )}
         </div>
 
-        {/* Activities & Expandable Skills Accordion */}
         <div className="space-y-3">
           {activities.length === 0 ? (
             <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200 dark:border-slate-800 text-center text-xs text-slate-500">
@@ -2218,7 +2228,6 @@ function ProfilesView({
                       : 'border-slate-200 dark:border-slate-800'
                   }`}
                 >
-                  {/* Large Mobile Touch Target Accordion Header */}
                   <button
                     type="button"
                     onClick={() => toggleAccordion(act.id)}
@@ -2257,7 +2266,6 @@ function ProfilesView({
                     </div>
                   </button>
 
-                  {/* Sign-off & Refresher Banner (Always visible when signed off) */}
                   {st.signoff && (
                     <div
                       className={`mx-4 mb-3 p-2.5 rounded-xl text-xs flex flex-wrap items-center justify-between gap-2 ${
@@ -2296,7 +2304,6 @@ function ProfilesView({
                     </div>
                   )}
 
-                  {/* Smooth CSS Grid Accordion Content (Hidden by Default) */}
                   <div
                     className={`grid transition-all duration-300 ease-in-out ${
                       isExpanded
@@ -2360,7 +2367,6 @@ function ProfilesView({
                           })}
                         </div>
 
-                        {/* Assessor Sign-off Action */}
                         {isAssessor && allSkillsDone && !st.signoff && (
                           <button
                             type="button"
@@ -2389,7 +2395,6 @@ function ProfilesView({
     );
   }
 
-  // Assessor-only Organisation Trainee Directory List
   const filteredTrainees = trainees.filter((t) => {
     const matchesSearch =
       t.name.toLowerCase().includes(queryText.toLowerCase()) ||
@@ -2413,6 +2418,7 @@ function ProfilesView({
         </div>
         <div className="flex items-center gap-1.5">
           <button
+            type="button"
             onClick={onOpenInvite}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition"
           >
@@ -2420,6 +2426,7 @@ function ProfilesView({
             Invite Trainee
           </button>
           <button
+            type="button"
             onClick={onExportCSV}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-emerald-400 transition"
           >
@@ -2429,7 +2436,6 @@ function ProfilesView({
         </div>
       </div>
 
-      {/* Search & Status Filter */}
       <div className="space-y-2">
         <div className="relative">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -2449,6 +2455,7 @@ function ProfilesView({
             ['signed_off', 'Signed Off']
           ].map(([val, label]) => (
             <button
+              type="button"
               key={val}
               onClick={() => setFilterStatus(val)}
               className={`px-3 py-1.5 rounded-full text-xs font-semibold whitespace-nowrap transition ${
@@ -2463,7 +2470,6 @@ function ProfilesView({
         </div>
       </div>
 
-      {/* Trainee Cards */}
       {filteredTrainees.length === 0 ? (
         <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200 dark:border-slate-800 text-center space-y-2">
           <p className="text-sm font-semibold">No trainees found</p>
@@ -2483,6 +2489,7 @@ function ProfilesView({
 
             return (
               <button
+                type="button"
                 key={t.id}
                 onClick={() => setSelectedTraineeId(t.id)}
                 className="w-full text-left bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 hover:border-emerald-400 transition shadow-sm flex items-center justify-between gap-3"
@@ -2557,7 +2564,6 @@ function EventsView({
   }, [activeEvent, activeTraineeId, isAssessor, currentUser]);
 
   if (activeEvent) {
-    // Trainees only see themselves; Assessors see all allocated org trainees
     const allocatedTrainees = isAssessor
       ? trainees.filter((t) => activeEvent.traineeIds.includes(t.id))
       : trainees.filter((t) => t.id === currentUser.id);
@@ -2569,6 +2575,7 @@ function EventsView({
     return (
       <div className="space-y-4">
         <button
+          type="button"
           onClick={() => setSelectedEventId(null)}
           className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-emerald-600 py-1"
         >
@@ -2576,7 +2583,6 @@ function EventsView({
           All Assessment Events
         </button>
 
-        {/* Event Banner */}
         <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 shadow-sm">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
@@ -2603,7 +2609,6 @@ function EventsView({
           )}
         </div>
 
-        {/* Horizontal Trainee Selector Pills (Assessor Only) */}
         {isAssessor && (
           <div>
             <div className="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">
@@ -2614,6 +2619,7 @@ function EventsView({
                 const selected = focusedTrainee?.id === t.id;
                 return (
                   <button
+                    type="button"
                     key={t.id}
                     onClick={() => setActiveTraineeId(t.id)}
                     className={`px-3.5 py-2.5 rounded-xl text-xs font-bold whitespace-nowrap transition flex items-center gap-2 border ${
@@ -2630,7 +2636,6 @@ function EventsView({
           </div>
         )}
 
-        {/* Live Skill Ticking & Sign-off Panel for Selected Trainee */}
         {focusedTrainee && (
           <div className="space-y-3">
             {activities.map((act) => {
@@ -2668,6 +2673,7 @@ function EventsView({
                       );
                       return (
                         <button
+                          type="button"
                           key={sk.id}
                           disabled={!isAssessor}
                           onClick={() =>
@@ -2698,9 +2704,9 @@ function EventsView({
                     })}
                   </div>
 
-                  {/* Sign-Off CTA once all skills in the activity are ticked */}
                   {isAssessor && allDone && (
                     <button
+                      type="button"
                       onClick={() =>
                         onOpenSignoffModal({
                           traineeId: focusedTrainee.id,
@@ -2729,7 +2735,6 @@ function EventsView({
     );
   }
 
-  // Events List
   const filteredEvents = events.filter(
     (ev) =>
       ev.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -2742,6 +2747,7 @@ function EventsView({
         <h1 className="text-lg font-bold">Assessment Events</h1>
         {isAssessor && (
           <button
+            type="button"
             onClick={onOpenNewEvent}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition"
           >
@@ -2765,6 +2771,7 @@ function EventsView({
       <div className="space-y-2.5">
         {filteredEvents.map((ev) => (
           <button
+            type="button"
             key={ev.id}
             onClick={() => setSelectedEventId(ev.id)}
             className="w-full text-left bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 hover:border-emerald-400 transition shadow-sm flex items-center justify-between gap-3"
@@ -2802,9 +2809,9 @@ function EventsView({
 }
 
 // ============================================================================
-// 11. MANAGE ACTIVITIES VIEW (ASSESSOR ONLY)
+// 11. ACTIVITIES VIEW (ASSESSOR & ADMIN)
 // ============================================================================
-function ManageActivitiesView({ activeOrg, activities, onNewActivity, onEditActivity }) {
+function ActivitiesView({ activeOrg, activities, onNewActivity, onEditActivity }) {
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
@@ -2815,6 +2822,7 @@ function ManageActivitiesView({ activeOrg, activities, onNewActivity, onEditActi
           </p>
         </div>
         <button
+          type="button"
           onClick={onNewActivity}
           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition"
         >
@@ -2842,6 +2850,7 @@ function ManageActivitiesView({ activeOrg, activities, onNewActivity, onEditActi
                 )}
               </div>
               <button
+                type="button"
                 onClick={() => onEditActivity(act)}
                 className="p-2 rounded-xl text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
                 title="Edit Activity"
@@ -2871,88 +2880,121 @@ function ManageActivitiesView({ activeOrg, activities, onNewActivity, onEditActi
 }
 
 // ============================================================================
-// 12. MODALS (SIGN-OFF, NEW EVENT, ACTIVITY EDITOR, INVITE TRAINEE, FIREBASE)
+// 12. MODALS (SIGNOFF, NEW EVENT, ACTIVITY FORM, INVITE TRAINEE, FIREBASE SETUP)
 // ============================================================================
-function FirebaseSetupModal({ config, onSave, onSeed, isFirebaseLive, onClose }) {
-  const [form, setForm] = useState(config || DEFAULT_FIREBASE_CONFIG);
-  const [copied, setCopied] = useState(false);
+function SignoffModal({ trainee, activity, existingSignoff, onSave, onClose }) {
+  const defaultMonths = activity?.defaultRefresherMonths || 12;
+  const [date, setDate] = useState(existingSignoff?.date || todayISO());
+  const [hasRefresher, setHasRefresher] = useState(
+    existingSignoff ? Boolean(existingSignoff.refresherDate) : true
+  );
+  const [refresherDate, setRefresherDate] = useState(
+    existingSignoff?.refresherDate || addMonthsISO(todayISO(), defaultMonths)
+  );
+  const [notes, setNotes] = useState(existingSignoff?.notes || '');
 
-  const copyRules = () => {
-    navigator.clipboard?.writeText(FIRESTORE_RULES_TEXT);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const handleDateChange = (newDate) => {
+    setDate(newDate);
+    if (!existingSignoff && hasRefresher) {
+      setRefresherDate(addMonthsISO(newDate, defaultMonths));
+    }
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    onSave({
+      traineeId: trainee.id,
+      activityId: activity.id,
+      date,
+      refresherDate: hasRefresher ? refresherDate : null,
+      notes
+    });
   };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
-      <div className="bg-white dark:bg-slate-900 w-full max-w-lg rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto">
-        <div className="flex items-center justify-between">
+      <form
+        onSubmit={handleSubmit}
+        className="bg-white dark:bg-slate-900 w-full max-w-md rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-xl space-y-4"
+      >
+        <div className="flex items-start justify-between">
           <div>
-            <h2 className="text-base font-bold">Firebase & Rules Setup</h2>
+            <h2 className="text-base font-bold">Activity Sign-Off</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Connect Cloud Firestore for real-time multi-phone sync.
+              {trainee?.name} • {activity?.title}
             </p>
           </div>
-          <button onClick={onClose} className="p-1 text-slate-400">
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 text-slate-400 hover:text-slate-600"
+          >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          {[
-            ['apiKey', 'API Key'],
-            ['authDomain', 'Auth Domain'],
-            ['projectId', 'Project ID'],
-            ['appId', 'App ID']
-          ].map(([key, label]) => (
-            <div key={key}>
-              <label className="block text-[11px] font-semibold mb-1">{label}</label>
-              <input
-                type="text"
-                value={form[key] || ''}
-                onChange={(e) => setForm({ ...form, [key]: e.target.value.trim() })}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono"
-              />
-            </div>
-          ))}
+        <div>
+          <label className="block text-xs font-semibold mb-1">Sign-Off Date</label>
+          <input
+            type="date"
+            required
+            value={date}
+            onChange={(e) => handleDateChange(e.target.value)}
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+          />
         </div>
 
-        <div className="flex gap-2">
-          <button
-            onClick={() => onSave(form)}
-            className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
-          >
-            Save & Connect
-          </button>
-          {isFirebaseLive && (
-            <button
-              onClick={onSeed}
-              className="px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-xs font-semibold"
-            >
-              Upload Sample Data
-            </button>
+        <div className="space-y-2">
+          <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer">
+            <input
+              type="checkbox"
+              checked={hasRefresher}
+              onChange={(e) => setHasRefresher(e.target.checked)}
+              className="rounded text-emerald-600 focus:ring-emerald-500"
+            />
+            <span>Schedule Refresher Due Date</span>
+          </label>
+          {hasRefresher && (
+            <input
+              type="date"
+              value={refresherDate}
+              onChange={(e) => setRefresherDate(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+            />
           )}
         </div>
 
         <div>
-          <div className="flex items-center justify-between mb-1">
-            <span className="text-xs font-bold">firestore.rules</span>
-            <button
-              onClick={copyRules}
-              className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400"
-            >
-              <Copy className="w-3.5 h-3.5" />
-              {copied ? 'Copied!' : 'Copy Rules'}
-            </button>
-          </div>
-          <pre className="p-3 rounded-xl bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-44">
-            {FIRESTORE_RULES_TEXT}
-          </pre>
+          <label className="block text-xs font-semibold mb-1">Notes (Optional)</label>
+          <textarea
+            rows={2}
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+            placeholder="Assessment observations..."
+            className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
+          />
         </div>
-      </div>
+
+        <div className="flex gap-2 pt-1">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm"
+          >
+            Save Sign-Off
+          </button>
+        </div>
+      </form>
     </div>
   );
 }
+
 function NewEventModal({ trainees, leadAssessorId, onSave, onClose }) {
   const [title, setTitle] = useState('');
   const [date, setDate] = useState(todayISO());
@@ -3084,6 +3126,7 @@ function NewEventModal({ trainees, leadAssessorId, onSave, onClose }) {
     </div>
   );
 }
+
 function ActivityFormModal({ mode, initialActivity, onSave, onClose }) {
   const [title, setTitle] = useState(initialActivity?.title || '');
   const [category, setCategory] = useState(initialActivity?.category || 'Safety');
@@ -3263,7 +3306,7 @@ function ActivityFormModal({ mode, initialActivity, onSave, onClose }) {
     </div>
   );
 }
-// 9. PROFILES DIRECTORY & INDIVIDUAL TRAINEE PROFILE VIEW
+
 function InviteTraineeModal({
   activeOrg,
   invites,
@@ -3312,16 +3355,18 @@ function InviteTraineeModal({
   const openMailClient = (inv) => {
     const url = buildInviteUrl(inv.token);
     const subject = encodeURIComponent(
-      `You're invited to join ${activeOrg?.name || 'SkillTrack'} on SkillTrack`
+      `Invitation to join ${activeOrg?.name || 'SkillTrack'}`
     );
     const body = encodeURIComponent(
       `Hi ${inv.invitedName || 'there'},\n\nYou have been invited to create your Trainee profile for ${
-        activeOrg?.name || 'our team'
-      } on SkillTrack.\n\nOpen this single-use invite link to get started (expires ${formatFriendlyDate(
+        activeOrg?.name || 'your organisation'
+      } on SkillTrack.\n\nOpen this single-use invite link to register (expires ${formatFriendlyDate(
         inv.expiresAt.slice(0, 10)
       )}):\n${url}\n\nInvite Token: ${inv.token}\n`
     );
-    window.open(`mailto:${encodeURIComponent(inv.email)}?subject=${subject}&body=${body}`);
+    window.open(
+      `mailto:${encodeURIComponent(inv.email)}?subject=${subject}&body=${body}`
+    );
   };
 
   return (
@@ -3335,7 +3380,7 @@ function InviteTraineeModal({
               <strong>{activeOrg?.name || 'your organisation'}</strong>.
             </p>
           </div>
-          <button onClick={onClose} className="p-1 text-slate-400">
+          <button type="button" onClick={onClose} className="p-1 text-slate-400">
             <X className="w-5 h-5" />
           </button>
         </div>
@@ -3348,7 +3393,7 @@ function InviteTraineeModal({
               type="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="trainee@company.org"
+              placeholder="trainee@company.example"
               className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
             />
           </div>
@@ -3362,7 +3407,7 @@ function InviteTraineeModal({
                 type="text"
                 value={invitedName}
                 onChange={(e) => setInvitedName(e.target.value)}
-                placeholder="Jordan Taylor"
+                placeholder="Drew Foster"
                 className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
               />
             </div>
@@ -3411,7 +3456,6 @@ function InviteTraineeModal({
           </button>
         </form>
 
-        {/* Newly Generated Invite Share Card */}
         {createdInvite && (
           <div className="p-3.5 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 space-y-2.5">
             <div className="flex items-center justify-between">
@@ -3446,7 +3490,6 @@ function InviteTraineeModal({
           </div>
         )}
 
-        {/* Organisation Invites History */}
         {invites.length > 0 && (
           <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
             <div className="text-xs font-bold text-slate-500 dark:text-slate-400">
@@ -3512,8 +3555,92 @@ function InviteTraineeModal({
   );
 }
 
-// ============================================================================
-// 10. ASSESSMENT EVENTS & LIVE EVENT RUNNER VIEW
+function FirebaseSetupModal({ config, onSave, onSeed, isFirebaseLive, onClose }) {
+  const [form, setForm] = useState(config || DEFAULT_FIREBASE_CONFIG);
+  const [copied, setCopied] = useState(false);
+
+  const copyRules = () => {
+    try {
+      navigator.clipboard?.writeText(FIRESTORE_RULES_TEXT);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch (_) {}
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-4">
+      <div className="bg-white dark:bg-slate-900 w-full max-w-lg rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-xl space-y-4 max-h-[90vh] overflow-y-auto">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-base font-bold">Firebase & Rules Setup (Admin)</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Configure Cloud Firestore sync and publish tenant security rules.
+            </p>
+          </div>
+          <button type="button" onClick={onClose} className="p-1 text-slate-400">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {[
+            ['apiKey', 'API Key'],
+            ['authDomain', 'Auth Domain'],
+            ['projectId', 'Project ID'],
+            ['appId', 'App ID']
+          ].map(([key, label]) => (
+            <div key={key}>
+              <label className="block text-[11px] font-semibold mb-1">{label}</label>
+              <input
+                type="text"
+                value={form[key] || ''}
+                onChange={(e) => setForm({ ...form, [key]: e.target.value.trim() })}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono"
+              />
+            </div>
+          ))}
+        </div>
+
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => onSave(form)}
+            className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+          >
+            Save & Connect
+          </button>
+          {isFirebaseLive && (
+            <button
+              type="button"
+              onClick={onSeed}
+              className="px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-xs font-semibold"
+            >
+              Upload Sample Data
+            </button>
+          )}
+        </div>
+
+        <div>
+          <div className="flex items-center justify-between mb-1">
+            <span className="text-xs font-bold">firestore.rules</span>
+            <button
+              type="button"
+              onClick={copyRules}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              {copied ? 'Copied!' : 'Copy Rules'}
+            </button>
+          </div>
+          <pre className="p-3 rounded-xl bg-slate-950 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-44">
+            {FIRESTORE_RULES_TEXT}
+          </pre>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ============================================================================
 // 13. AUTHENTICATION & INVITE-ONLY TRAINEE ONBOARDING SCREEN
 // ============================================================================
@@ -3528,13 +3655,11 @@ function AuthScreen({
   client,
   onLogin,
   onBroadcast,
-  onOpenSetup,
   darkMode,
   setDarkMode,
   isOnline,
   pendingCount
 }) {
-  // Detect ?invite=<TOKEN> in URL automatically
   const urlInviteToken = useMemo(() => {
     try {
       const params = new URLSearchParams(window.location.search);
@@ -3556,7 +3681,6 @@ function AuthScreen({
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Validate invite token from local state or Firestore
   useEffect(() => {
     const cleanToken = inviteToken.trim();
     if (!cleanToken) {
@@ -3592,7 +3716,6 @@ function AuthScreen({
     };
   }, [inviteToken, invites, isFirebaseLive, client]);
 
-  // Handle incoming Firebase email magic link
   useEffect(() => {
     if (!isFirebaseLive || !client?.auth) return;
     if (isSignInWithEmailLink(client.auth, window.location.href)) {
@@ -3625,7 +3748,6 @@ function AuthScreen({
     setErrorMsg('');
     setStatusMsg('');
 
-    // 1. Magic Link Sign-In
     if (mode === 'magic') {
       if (isFirebaseLive && client?.auth) {
         try {
@@ -3647,13 +3769,12 @@ function AuthScreen({
         if (matched) {
           onLogin(matched);
         } else {
-          setErrorMsg('In preview mode, use a Quick Access account below.');
+          setErrorMsg('In preview mode, select a Preview Account below.');
         }
       }
       return;
     }
 
-    // 2. Invite-Only Trainee Profile Creation
     if (mode === 'invite') {
       const cleanToken = inviteToken.trim();
       if (!cleanToken || !resolvedInvite) {
@@ -3665,7 +3786,7 @@ function AuthScreen({
         return;
       }
       if (new Date(resolvedInvite.expiresAt) < new Date()) {
-        setErrorMsg('This invite link has expired. Ask your Assessor for a new invite.');
+        setErrorMsg('This invite link has expired.');
         return;
       }
 
@@ -3730,7 +3851,7 @@ function AuthScreen({
       return;
     }
 
-    // 3. Assessor / Organisation Admin Registration (Trainee self-registration removed)
+    // New Org registration creates an Organisation + Admin account
     if (mode === 'register_assessor') {
       if (!orgName.trim()) {
         setErrorMsg('Please enter your Organisation name.');
@@ -3756,7 +3877,7 @@ function AuthScreen({
             organisationId: orgId,
             name: name.trim() || email.split('@')[0],
             email: email.trim(),
-            role: 'assessor',
+            role: 'admin',
             department: 'Administration',
             avatar: (name.trim() || email).slice(0, 2).toUpperCase()
           };
@@ -3769,18 +3890,19 @@ function AuthScreen({
         }
       } else {
         const orgId = `org-${Date.now().toString(36)}`;
+        const userId = `u-${Date.now()}`;
         const newOrg = {
           id: orgId,
           name: orgName.trim(),
           createdAt: todayISO(),
-          createdBy: `u-${Date.now()}`
+          createdBy: userId
         };
         const newUser = {
-          id: newOrg.createdBy,
+          id: userId,
           organisationId: orgId,
           name: name.trim() || email.split('@')[0],
           email: email.trim(),
-          role: 'assessor',
+          role: 'admin',
           department: 'Administration',
           avatar: (name.trim() || email).slice(0, 2).toUpperCase()
         };
@@ -3794,7 +3916,6 @@ function AuthScreen({
       return;
     }
 
-    // 4. Standard Email + Password Sign-In
     if (isFirebaseLive && client?.auth) {
       try {
         const cred = await signInWithEmailAndPassword(
@@ -3804,7 +3925,9 @@ function AuthScreen({
         );
         const snap = await getDoc(doc(client.db, 'users', cred.user.uid));
         if (!snap.exists()) {
-          setErrorMsg('User profile not found. Please accept an invite or register an organisation.');
+          setErrorMsg(
+            'User profile not found. Accept an invite or create a new organisation.'
+          );
           return;
         }
         onLogin({ id: cred.user.uid, ...snap.data() });
@@ -3818,7 +3941,9 @@ function AuthScreen({
       if (matched) {
         onLogin(matched);
       } else {
-        setErrorMsg('Account not found in preview. Try Quick Access below or Accept Invite.');
+        setErrorMsg(
+          'Account not found in preview. Select a Preview Account below or Accept Invite.'
+        );
       }
     }
   };
@@ -3831,7 +3956,6 @@ function AuthScreen({
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 flex flex-col justify-center px-4 py-8">
       <div className="max-w-md w-full mx-auto space-y-5">
-        {/* Top Bar */}
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="w-10 h-10 rounded-2xl bg-emerald-600 text-white flex items-center justify-center shadow">
@@ -3844,25 +3968,16 @@ function AuthScreen({
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              onClick={onOpenSetup}
-              className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center gap-1.5"
-            >
-              <Cloud className="w-3.5 h-3.5 text-emerald-600" />
-              {isFirebaseLive ? 'Firebase Live' : 'Firebase Setup'}
-            </button>
-            <button
-              onClick={() => setDarkMode((d) => !d)}
-              aria-label="Toggle theme"
-              className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
-            >
-              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => setDarkMode((d) => !d)}
+            aria-label="Toggle theme"
+            className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+          >
+            {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
         </div>
 
-        {/* Status Banner */}
         {(!isOnline || pendingCount > 0) && (
           <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-center justify-between">
             <span>
@@ -3872,7 +3987,6 @@ function AuthScreen({
           </div>
         )}
 
-        {/* Auth Mode Switcher Card */}
         <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
           <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold">
             {[
@@ -3900,11 +4014,10 @@ function AuthScreen({
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-3">
-            {/* ACCEPT TRAINEE INVITE FLOW */}
             {mode === 'invite' && (
               <>
                 <div className="p-3 rounded-xl bg-sky-50/70 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-xs text-sky-900 dark:text-sky-200">
-                  Trainee accounts are invite-only. Enter the invite token or link sent by your Assessor.
+                  Trainee accounts are invite-only. Enter the invite token or link sent by your Assessor or Admin.
                 </div>
 
                 <div>
@@ -3915,11 +4028,10 @@ function AuthScreen({
                     value={inviteToken}
                     onChange={(e) => {
                       const val = e.target.value;
-                      // Support pasting either full URL or raw token
                       const match = val.match(/invite=([^&]+)/i);
                       setInviteToken(match ? decodeURIComponent(match[1]) : val);
                     }}
-                    placeholder="e.g. INV-ALPINE-DEMO"
+                    placeholder="e.g. INV-NORTHSTAR-SAMPLE"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm font-mono"
                   />
                   {checkingInvite && (
@@ -3945,7 +4057,7 @@ function AuthScreen({
                     type="text"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="Jordan Taylor"
+                    placeholder="Drew Foster"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
                   />
                 </div>
@@ -3958,7 +4070,7 @@ function AuthScreen({
                     value={resolvedInvite?.email || email}
                     readOnly={Boolean(resolvedInvite?.email)}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="trainee@company.org"
+                    placeholder="trainee@company.example"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/80 text-sm"
                   />
                 </div>
@@ -3977,11 +4089,10 @@ function AuthScreen({
               </>
             )}
 
-            {/* NEW ORGANISATION / ASSESSOR ADMIN REGISTRATION */}
             {mode === 'register_assessor' && (
               <>
                 <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-200">
-                  Create a new Organisation workspace as an <strong>Assessor / Admin</strong>. You can invite Trainees once signed in.
+                  Create a new Organisation workspace as an <strong>Admin</strong>. You can invite Trainees once signed in.
                 </div>
 
                 <div>
@@ -4000,7 +4111,7 @@ function AuthScreen({
 
                 <div>
                   <label className="block text-xs font-semibold mb-1">
-                    Assessor Full Name
+                    Admin Full Name
                   </label>
                   <input
                     required
@@ -4019,7 +4130,7 @@ function AuthScreen({
                     type="email"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="alex@company.org"
+                    placeholder="alex@company.example"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
                   />
                 </div>
@@ -4038,7 +4149,6 @@ function AuthScreen({
               </>
             )}
 
-            {/* STANDARD SIGN-IN OR MAGIC LINK */}
             {(mode === 'signin' || mode === 'magic') && (
               <>
                 <div>
@@ -4048,7 +4158,7 @@ function AuthScreen({
                     type="email"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="you@team.org"
+                    placeholder="you@team.example"
                     className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-sm"
                   />
                 </div>
@@ -4106,17 +4216,17 @@ function AuthScreen({
                 : mode === 'invite'
                 ? 'Accept Invite & Create Trainee Profile'
                 : mode === 'register_assessor'
-                ? 'Create Organisation & Assessor Account'
+                ? 'Create Organisation & Admin Account'
                 : 'Send Magic Link'}
             </button>
           </form>
         </div>
 
-        {/* Multi-Organisation Preview Switcher */}
+        {/* Preview Accounts Across Roles & Organisations */}
         <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 border border-slate-200 dark:border-slate-800 shadow-sm space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
-              Preview Accounts (Multi-Org Isolation)
+              Preview Accounts (Admin, Assessor, Trainee)
             </span>
             <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-400">
               <ShieldCheck className="w-3 h-3 text-emerald-600" />
@@ -4124,10 +4234,11 @@ function AuthScreen({
             </span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {users.slice(0, 5).map((u) => {
+            {users.slice(0, 6).map((u) => {
               const org = organisations.find((o) => o.id === u.organisationId);
               return (
                 <button
+                  type="button"
                   key={u.id}
                   onClick={() => onLogin(u)}
                   className="text-left p-2.5 rounded-xl border border-slate-100 dark:border-slate-800 hover:border-emerald-400 bg-slate-50/70 dark:bg-slate-800/40 transition"
@@ -4136,7 +4247,9 @@ function AuthScreen({
                     <span className="text-xs font-bold truncate">{u.name}</span>
                     <span
                       className={`text-[10px] font-semibold uppercase ${
-                        u.role === 'assessor'
+                        u.role === 'admin'
+                          ? 'text-violet-600 dark:text-violet-400'
+                          : u.role === 'assessor'
                           ? 'text-emerald-600 dark:text-emerald-400'
                           : 'text-sky-600 dark:text-sky-400'
                       }`}
@@ -4157,11 +4270,11 @@ function AuthScreen({
               type="button"
               onClick={() => {
                 setMode('invite');
-                setInviteToken('INV-ALPINE-DEMO');
+                setInviteToken('INV-NORTHSTAR-SAMPLE');
               }}
               className="font-mono font-semibold text-emerald-600 dark:text-emerald-400 underline"
             >
-              INV-ALPINE-DEMO
+              INV-NORTHSTAR-SAMPLE
             </button>
           </div>
         </div>
