@@ -132,10 +132,10 @@ service cloud.firestore {
         canAssessInOrg(resource.data.organisationId)
       );
 
-      // New Org Admin/Assessor creation OR Invite-backed Trainee creation
+      // New Org Assessor creation OR Invite-backed Trainee creation
       allow create: if isSignedIn() && request.auth.uid == userId && (
         (
-          (request.resource.data.role == 'admin' || request.resource.data.role == 'assessor') &&
+          request.resource.data.role == 'assessor' &&
           request.resource.data.organisationId is string
         ) ||
         (
@@ -3851,7 +3851,7 @@ function AuthScreen({
       return;
     }
 
-    // New Org registration creates an Organisation + Admin account
+    // New Org registration creates an Organisation + Assessor account
     if (mode === 'register_assessor') {
       if (!orgName.trim()) {
         setErrorMsg('Please enter your Organisation name.');
@@ -3877,8 +3877,8 @@ function AuthScreen({
             organisationId: orgId,
             name: name.trim() || email.split('@')[0],
             email: email.trim(),
-            role: 'admin',
-            department: 'Administration',
+            role: 'assessor',
+            department: 'Assessments',
             avatar: (name.trim() || email).slice(0, 2).toUpperCase()
           };
           await setDoc(doc(client.db, 'organisations', orgId), newOrg);
@@ -3902,8 +3902,8 @@ function AuthScreen({
           organisationId: orgId,
           name: name.trim() || email.split('@')[0],
           email: email.trim(),
-          role: 'admin',
-          department: 'Administration',
+          role: 'assessor',
+          department: 'Assessments',
           avatar: (name.trim() || email).slice(0, 2).toUpperCase()
         };
         const nextOrgs = [...organisations, newOrg];
@@ -4092,7 +4092,7 @@ function AuthScreen({
             {mode === 'register_assessor' && (
               <>
                 <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-900 dark:text-emerald-200">
-                  Create a new Organisation workspace as an <strong>Admin</strong>. You can invite Trainees once signed in.
+                  Create a new Organisation workspace as an <strong>Assessor</strong>. You can invite Trainees once signed in.
                 </div>
 
                 <div>
@@ -4111,7 +4111,7 @@ function AuthScreen({
 
                 <div>
                   <label className="block text-xs font-semibold mb-1">
-                    Admin Full Name
+                    Assessor Full Name
                   </label>
                   <input
                     required
@@ -4216,7 +4216,7 @@ function AuthScreen({
                 : mode === 'invite'
                 ? 'Accept Invite & Create Trainee Profile'
                 : mode === 'register_assessor'
-                ? 'Create Organisation & Admin Account'
+                ? 'Create Organisation & Assessor Account'
                 : 'Send Magic Link'}
             </button>
           </form>
